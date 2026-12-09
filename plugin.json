@@ -1,0 +1,10 @@
+{
+  "name": "AutoWiFi5G",
+  "author": "Custom",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["wifi", "network", "5ghz"],
+    "description": "Automatically retries connecting to a saved _5G Wi-Fi network on startup."
+  }
+}
