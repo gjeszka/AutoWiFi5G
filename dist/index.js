@@ -1,14 +1,43 @@
-const { createElement: e, useState, useEffect } = window.SP_REACT || {};
+const { createElement: e, useState, useEffect, useRef } = window.SP_REACT || {};
 const DFL = window.DFL || window.DECKY_UI || {};
 const definePlugin = DFL.definePlugin || ((fn) => fn);
 const PanelSection = DFL.PanelSection || ((props) => e("div", null, props.children));
 const PanelSectionRow = DFL.PanelSectionRow || ((props) => e("div", null, props.children));
+const ToggleField =
+  DFL.ToggleField ||
+  (({ label, description, checked, disabled, onChange }) =>
+    e(
+      "label",
+      {
+        style: {
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          padding: "8px 0",
+          width: "100%",
+          cursor: disabled ? "default" : "pointer",
+          fontSize: "14px",
+          opacity: disabled ? 0.6 : 1
+        }
+      },
+      e("span", null, description ? `${label} — ${description}` : label),
+      e("input", {
+        type: "checkbox",
+        checked: Boolean(checked),
+        disabled: Boolean(disabled),
+        onChange: (ev) => onChange && onChange(Boolean(ev.target.checked)),
+        style: { width: "18px", height: "18px", cursor: disabled ? "default" : "pointer" }
+      })
+    ));
 const staticClasses = DFL.staticClasses || { Title: "" };
 
 const Content = ({ serverAPI }) => {
   const [status, setStatus] = useState("Checking...");
   const [running, setRunning] = useState(false);
   const [maxAttempts, setMaxAttempts] = useState(5);
+  const [autoOnBootWake, setAutoOnBootWake] = useState(true);
+  const [savingAuto, setSavingAuto] = useState(false);
+  const toggleSeqRef = useRef(0);
 
   const callBackend = async (method, args = {}) => {
     if (!serverAPI || typeof serverAPI.callPluginMethod !== "function") {
@@ -25,12 +54,16 @@ const Content = ({ serverAPI }) => {
   };
 
   const fetchState = async () => {
+    const seqAtStart = toggleSeqRef.current;
     try {
       const data = await callBackend("get_state", {});
       if (data && typeof data === "object") {
         if (typeof data.status === "string") setStatus(data.status);
         if ("running" in data) setRunning(Boolean(data.running));
         if (typeof data.max_attempts === "number") setMaxAttempts(data.max_attempts);
+        if ("auto_on_boot_wake" in data && seqAtStart === toggleSeqRef.current) {
+          setAutoOnBootWake(Boolean(data.auto_on_boot_wake));
+        }
       }
     } catch (err) {
       setStatus(`Err: ${err && err.message ? err.message : String(err)}`);
@@ -54,6 +87,31 @@ const Content = ({ serverAPI }) => {
       await fetchState();
     } catch (err) {
       setStatus(`Err: ${err && err.message ? err.message : String(err)}`);
+    }
+  };
+
+  const handleToggleAuto = async (nextChecked) => {
+    const prevValue = autoOnBootWake;
+    const seq = ++toggleSeqRef.current;
+    setAutoOnBootWake(nextChecked);
+    setSavingAuto(true);
+    try {
+      const res = await callBackend("set_auto_on_boot_wake", { enabled: nextChecked });
+      if (seq === toggleSeqRef.current) {
+        if (typeof res === "boolean") {
+          setAutoOnBootWake(res);
+        }
+        await fetchState();
+      }
+    } catch (err) {
+      if (seq === toggleSeqRef.current) {
+        setAutoOnBootWake(prevValue);
+        setStatus(`Err: ${err && err.message ? err.message : String(err)}`);
+      }
+    } finally {
+      if (seq === toggleSeqRef.current) {
+        setSavingAuto(false);
+      }
     }
   };
 
@@ -87,6 +145,16 @@ const Content = ({ serverAPI }) => {
       PanelSectionRow,
       null,
       e("div", { style: { padding: "6px 0", fontSize: "14px", wordBreak: "break-word" } }, status)
+    ),
+    e(
+      PanelSectionRow,
+      null,
+      e(ToggleField, {
+        label: "Auto connect on boot / wake",
+        checked: autoOnBootWake,
+        disabled: savingAuto,
+        onChange: handleToggleAuto
+      })
     ),
     e(
       PanelSectionRow,
