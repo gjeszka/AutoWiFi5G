@@ -4,102 +4,145 @@ import os
 import subprocess
 import decky
 
+DEFAULT_MAX_ATTEMPTS = 5
+
+
 class Plugin:
+    api_version = 0
     status_text = "Idle"
     is_running = False
-    max_attempts = 15
+    max_attempts = DEFAULT_MAX_ATTEMPTS
 
-    def _get_settings_path(self):
-        settings_dir = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", os.path.expanduser("~/homebrew/settings/AutoWiFi5G"))
+    @staticmethod
+    def _get_settings_path():
+        settings_dir = getattr(
+            decky,
+            "DECKY_PLUGIN_SETTINGS_DIR",
+            os.path.expanduser("~/homebrew/settings/AutoWiFi5G"),
+        )
         os.makedirs(settings_dir, exist_ok=True)
         return os.path.join(settings_dir, "settings.json")
 
-    def _load_settings(self):
-        path = self._get_settings_path()
+    @staticmethod
+    def _load_settings():
+        path = Plugin._get_settings_path()
         if os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    val = int(data.get("max_attempts", 15))
-                    self.max_attempts = max(1, min(100, val))
+                    val = int(data.get("max_attempts", DEFAULT_MAX_ATTEMPTS))
+                    Plugin.max_attempts = max(1, min(100, val))
             except Exception as e:
                 decky.logger.error(f"AutoWiFi5G: Failed to load settings: {e}")
 
-    def _save_settings(self):
-        path = self._get_settings_path()
+    @staticmethod
+    def _save_settings():
+        path = Plugin._get_settings_path()
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump({"max_attempts": self.max_attempts}, f, indent=2)
+                json.dump({"max_attempts": Plugin.max_attempts}, f, indent=2)
         except Exception as e:
             decky.logger.error(f"AutoWiFi5G: Failed to save settings: {e}")
 
     async def _main(self):
-        self._load_settings()
-        decky.logger.info(f"AutoWiFi5G: Backend started (max_attempts={self.max_attempts}).")
-        asyncio.create_task(self.connect_5g_loop())
+        Plugin._load_settings()
+        decky.logger.info(
+            f"AutoWiFi5G: Backend started (api_version={Plugin.api_version}, max_attempts={Plugin.max_attempts})"
+        )
+        asyncio.create_task(Plugin.connect_5g_loop())
+
+    async def _unload(self):
+        Plugin._save_settings()
+
+    @staticmethod
+    def _run(args):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=15)
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        except Exception as e:
+            return 1, "", str(e)
+
+    @staticmethod
+    def _get_saved_5g_connections():
+        rc, out, _ = Plugin._run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+        if rc != 0:
+            return []
+        matches = []
+        for line in out.splitlines():
+            parts = line.rsplit(":", 1)
+            if len(parts) == 2 and parts[1].strip() == "802-11-wireless":
+                name = parts[0].strip()
+                if name.endswith("_5G") and name not in matches:
+                    matches.append(name)
+        return matches
+
+    @staticmethod
+    def _get_actually_connected_ssid():
+        rc, out, _ = Plugin._run(["nmcli", "-t", "-f", "IN-USE,SSID", "dev", "wifi"])
+        if rc != 0:
+            return None
+        for line in out.splitlines():
+            # Escape colons in SSID if any by splitting from the right
+            if ":" not in line:
+                continue
+            in_use, ssid = line.split(":", 1)
+            if in_use.strip() == "*" and ssid.strip():
+                return ssid.strip()
+        return None
 
     async def get_state(self):
         return {
-            "status": self.status_text,
-            "running": self.is_running,
-            "max_attempts": self.max_attempts
+            "status": Plugin.status_text,
+            "running": Plugin.is_running,
+            "max_attempts": Plugin.max_attempts,
         }
 
-    async def change_max_attempts(self, delta: int):
-        self.max_attempts = max(1, min(100, self.max_attempts + int(delta)))
-        self._save_settings()
-        decky.logger.info(f"AutoWiFi5G: max_attempts updated to {self.max_attempts}")
-        return self.max_attempts
+    async def change_max_attempts(self, delta: int = 0, max_attempts: int | None = None):
+        if max_attempts is not None:
+            Plugin.max_attempts = max(1, min(100, int(max_attempts)))
+        else:
+            Plugin.max_attempts = max(1, min(100, Plugin.max_attempts + int(delta)))
+        Plugin._save_settings()
+        decky.logger.info(f"AutoWiFi5G: max_attempts={Plugin.max_attempts}")
+        return Plugin.max_attempts
 
     async def trigger_reconnect(self):
-        if not self.is_running:
-            asyncio.create_task(self.connect_5g_loop())
+        if not Plugin.is_running:
+            asyncio.create_task(Plugin.connect_5g_loop())
         return True
 
-    async def connect_5g_loop(self):
-        if self.is_running:
+    @staticmethod
+    async def connect_5g_loop():
+        if Plugin.is_running:
             return
-        self.is_running = True
+        Plugin.is_running = True
         delay_seconds = 3
 
         try:
-            attempt = 0
-            while attempt < self.max_attempts:
-                attempt += 1
+            saved_5g = await asyncio.to_thread(Plugin._get_saved_5g_connections)
+            if not saved_5g:
+                Plugin.status_text = "No saved _5G profile found"
+                return
 
-                # Check active Wi-Fi connection
-                active_wifi = self.run_cmd("nmcli -t -f ACTIVE,SSID dev wifi | grep '^yes:'")
-                if "_5G" in active_wifi:
-                    ssid = active_wifi.split(":", 1)[1] if ":" in active_wifi else active_wifi
-                    self.status_text = f"Connected: {ssid}"
-                    decky.logger.info(f"AutoWiFi5G: {self.status_text}")
+            for attempt in range(1, Plugin.max_attempts + 1):
+                connected_ssid = await asyncio.to_thread(Plugin._get_actually_connected_ssid)
+                if connected_ssid and connected_ssid in saved_5g:
+                    Plugin.status_text = f"Connected: {connected_ssid}"
                     return
 
-                # Find saved Wi-Fi connection ending with _5G
-                saved_conns = self.run_cmd("nmcli -t -f NAME,TYPE connection show | grep ':802-11-wireless'")
-                target_ssid = None
-                for line in saved_conns.splitlines():
-                    name = line.split(":")[0]
-                    if name.endswith("_5G"):
-                        target_ssid = name
-                        break
+                target_conn = saved_5g[0]
+                Plugin.status_text = f"Attempt {attempt}/{Plugin.max_attempts}: {target_conn}..."
 
-                if not target_ssid:
-                    self.status_text = "No saved _5G network found"
-                    decky.logger.warning("AutoWiFi5G: No saved _5G profile found.")
-                    return
-
-                self.status_text = f"Attempt {attempt}/{self.max_attempts}: {target_ssid}..."
-                decky.logger.info(f"AutoWiFi5G: {self.status_text}")
-
-                self.run_cmd(f"nmcli connection up '{target_ssid}'")
+                await asyncio.to_thread(
+                    Plugin._run, ["nmcli", "connection", "up", target_conn]
+                )
                 await asyncio.sleep(delay_seconds)
 
-            self.status_text = f"Failed after {self.max_attempts} attempts"
-            decky.logger.error("AutoWiFi5G: Max attempts reached.")
-        finally:
-            self.is_running = False
+                connected_ssid = await asyncio.to_thread(Plugin._get_actually_connected_ssid)
+                if connected_ssid and connected_ssid in saved_5g:
+                    Plugin.status_text = f"Connected: {connected_ssid}"
+                    return
 
-    def run_cmd(self, cmd):
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        return result.stdout.strip()
+            Plugin.status_text = f"Not connected to _5G (attempts: {Plugin.max_attempts})"
+        finally:
+            Plugin.is_running = False
