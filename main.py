@@ -184,8 +184,17 @@ class Plugin:
     async def set_auto_on_boot_wake(self, enabled: bool):
         Plugin.auto_on_boot_wake = bool(enabled)
         Plugin._save_settings()
-        if not Plugin.auto_on_boot_wake and not Plugin.is_running:
-            Plugin.status_text = "Idle (auto disabled)"
+        if not Plugin.auto_on_boot_wake:
+            if not Plugin.is_running:
+                Plugin.status_text = "Idle (auto disabled)"
+        else:
+            if not Plugin.is_running:
+                saved_5g = await asyncio.to_thread(Plugin._get_saved_5g_connections)
+                connected_ssid = await asyncio.to_thread(Plugin._get_actually_connected_ssid)
+                if connected_ssid and connected_ssid in saved_5g:
+                    Plugin.status_text = f"Connected: {connected_ssid}"
+                else:
+                    Plugin.status_text = "Idle"
         decky.logger.info(f"AutoWiFi5G: auto_on_boot_wake={Plugin.auto_on_boot_wake}")
         return Plugin.auto_on_boot_wake
 
